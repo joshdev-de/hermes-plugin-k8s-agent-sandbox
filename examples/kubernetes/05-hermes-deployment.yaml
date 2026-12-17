@@ -48,7 +48,7 @@ spec:
               /opt/hermes/bin/hermes plugins install "$PLUGIN_REPO" --ref "$want" --force --yes-deps --enable
           env:
             - { name: PLUGIN_REPO, value: "https://github.com/joshdev-de/hermes-plugin-k8s-agent-sandbox.git" }
-            - { name: PLUGIN_REF, value: v0.1.0 }   # release tag
+            - { name: PLUGIN_REF, value: v0.1.1 }   # release tag
             - { name: HERMES_HOME, value: /opt/data }
             - { name: HOME, value: /tmp }
           securityContext:

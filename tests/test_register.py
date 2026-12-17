@@ -57,11 +57,13 @@ def test_manifest_declares_what_register_registers(monkeypatch):
     assert sorted(manifest["provides_hooks"]) == sorted(ctx.hooks)
 
 
-def test_archived_sessions_keep_their_sandboxes(monkeypatch):
+@pytest.mark.parametrize("reason", ["archive", "profile_repair"])
+def test_sessions_that_live_on_keep_their_sandboxes(monkeypatch, reason):
+    """An archived session stays resumable; a repaired one moved to another profile (same id)."""
     def no_cluster():
         raise AssertionError("must not touch the cluster")
     monkeypatch.setattr(plugin, "_sandboxes", no_cluster)
-    plugin._on_session_delete(session_id="abc", reason="archive")
+    plugin._on_session_delete(session_id="abc", reason=reason)
 
 
 def upkeep_threads():

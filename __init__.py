@@ -27,7 +27,7 @@ Lifecycle of a session's sandbox:
   - suspended by the orphan sweep when no Hermes process has used it for K8S_AGENT_SANDBOX_ORPHAN_IDLE
     (Hermes was killed or restarted before it could clean up);
   - deleted, with its volume, when Hermes deletes or prunes the session (on_session_delete
-    hook; archiving a session keeps it, since archived sessions stay resumable);
+    hook; archiving a session or moving it to another profile keeps it);
   - deleted by the controller K8S_AGENT_SANDBOX_MAX_IDLE after a Hermes process last held it (a safety
     net against claims nothing else deletes).
 
@@ -155,15 +155,21 @@ class AgentSandboxProvider(TerminalEnvironmentProvider):
                                        lease=_sandboxes().acquire(task_id, persistent=persistent))
 
 
+# on_session_delete reasons after which the session still exists (see _on_session_delete).
+_KEEPS_SANDBOX = frozenset({"archive", "profile_repair"})
+
+
 def _on_session_delete(session_id: Optional[str] = None, reason: Optional[str] = None,
                        deleted_ids: Optional[list[str]] = None, **kwargs: Any) -> None:
     """Hermes deleted or pruned sessions: delete their sandboxes and volumes.
 
-    Fired after a committed delete/prune (manual or sessions.auto_prune) and after an archive
-    (reason="archive"). Archived sessions stay resumable, so archives keep their sandbox.
+    Fired after a committed delete/prune (manual or sessions.auto_prune), after an archive
+    (reason="archive") and after `hermes sessions repair-profiles` moved a session to another
+    profile (reason="profile_repair"). Archived sessions stay resumable and a moved session keeps
+    its id (claims are named by session id, not profile), so both keep their sandbox.
     Fail-open: errors are logged, never raised into Hermes.
     """
-    if reason == "archive":
+    if reason in _KEEPS_SANDBOX:
         return
     ids = [i for i in (deleted_ids or [session_id]) if i]
     if not ids:
