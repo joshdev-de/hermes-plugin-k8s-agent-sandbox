@@ -1,7 +1,7 @@
 manifest_version: 2
 api_version: 1
 name: k8s_agent_sandbox
-version: "0.1.0"
+version: "0.1.1"
 description: >-
   Terminal backend (terminal.backend: k8s_agent_sandbox) that runs Hermes's terminal, file and
   code-execution tools in Kubernetes Agent Sandbox pods, one gVisor sandbox per session.
