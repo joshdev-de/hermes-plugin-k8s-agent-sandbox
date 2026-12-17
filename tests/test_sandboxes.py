@@ -8,6 +8,7 @@ import pytest
 from hermes_plugins.k8s_agent_sandbox import files, sandboxes   # loaded by conftest.py
 from hermes_plugins.k8s_agent_sandbox.settings import Settings
 from fakes import FakeCluster, FakeSdk
+from terminal_backends.file_sync import SyncEntry   # conftest.py's stand-in
 
 NS = "hermes-sandboxes"
 TASK = "session:cli:abc123"
@@ -19,7 +20,7 @@ def host_files(tmp_path):
     """One Hermes file on the host, synced to /root/.hermes/skills/a.md."""
     path = tmp_path / "a.md"
     path.write_text("skill")
-    return [(str(path), "/root/.hermes/skills/a.md")]
+    return [SyncEntry(str(path), "/root/.hermes/skills/a.md", "a.md")]
 
 
 @pytest.fixture

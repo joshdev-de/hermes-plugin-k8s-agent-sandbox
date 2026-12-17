@@ -1,7 +1,7 @@
 """Hermes's files in the sandbox: ``HermesFiles.ensure()``, one idempotent "make sure they're there".
 
 The same files Hermes's Docker/Podman backend mounts read-only (credential files, skills, cache:
-tools.credential_files), copied one-way into /root/.hermes: no bulk_download_fn, so nothing the
+terminal_backends.credential_files), copied one-way into /root/.hermes: no bulk_download_fn, so nothing the
 sandbox changes flows back to Hermes. /root/.hermes is a temporary folder (not on the volume), so
 every new pod starts without them.
 
@@ -15,9 +15,10 @@ A full copy also happens on the first ``ensure()`` of each HermesFiles and with 
 FileSyncManager only knows what its own instance pushed, so a sandbox this instance didn't fill
 may hold files Hermes has since removed.
 
-The sync machinery is Hermes's own (tools.environments.file_sync, the same its remote backends
-use), which is not part of the public plugin API. If a Hermes release moves it, the plugin still
-loads and runs commands, only without Hermes's files in the sandbox (logged once per process).
+The sync machinery is Hermes's own (terminal_backends.file_sync since Hermes 1.0,
+tools.environments.file_sync before; the same its remote backends use), which is not part of the
+public plugin API. If a Hermes release moves it again, the plugin still loads and runs commands,
+only without Hermes's files in the sandbox (logged once per process).
 """
 
 from __future__ import annotations
@@ -31,7 +32,10 @@ import threading
 from typing import Any, Callable, Optional
 
 try:   # private Hermes API (see above): fail soft, so the backend keeps working without the files
-    from tools.environments.file_sync import FileSyncManager, iter_sync_files, quoted_rm_command
+    try:   # Hermes >= 1.0
+        from terminal_backends.file_sync import FileSyncManager, iter_sync_files, quoted_rm_command
+    except ImportError:   # Hermes 0.23.x
+        from tools.environments.file_sync import FileSyncManager, iter_sync_files, quoted_rm_command
 except ImportError as e:
     FileSyncManager = iter_sync_files = quoted_rm_command = None
     FILE_SYNC_MISSING: Optional[str] = str(e)
@@ -56,7 +60,10 @@ class HermesFiles:
     """Hermes's files in one sandbox, for one Lease. ``ensure()`` raises when the sandbox can't be
     reached (the caller decides whether that means it was suspended)."""
 
-    def __init__(self, get_files: Optional[Callable[[], list[tuple[str, str]]]] = None):
+    def __init__(self, get_files: Optional[Callable[[], list[Any]]] = None):
+        """*get_files* replaces ``iter_sync_files`` (tests). It must return what this Hermes's
+        FileSyncManager takes: ``SyncEntry`` records since Hermes 1.0.6 (bare pairs are refused),
+        ``(host_path, remote_path)`` pairs before."""
         self._get_files = get_files or (lambda: iter_sync_files(REMOTE_HERMES))
         self._sync: Optional[FileSyncManager] = None
         self._lock = threading.Lock()
@@ -96,7 +103,7 @@ def _warn_missing() -> None:
     global _missing_warned
     if not _missing_warned:
         _missing_warned = True
-        logger.warning("k8s_agent_sandbox: this Hermes has no compatible tools.environments.file_sync "
+        logger.warning("k8s_agent_sandbox: this Hermes has no compatible terminal_backends.file_sync "
                        "(%s): sandboxes run without Hermes's skills, cache and credential files",
                        FILE_SYNC_MISSING)
 

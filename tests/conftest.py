@@ -4,9 +4,11 @@ The repository root is the plugin package (it has an ``__init__.py``), so pytest
 running any test here; with these stubs that import succeeds offline.
 """
 
+import dataclasses
 import shlex
 import sys
 import types
+from typing import Optional
 
 
 def _module(name: str, **attrs) -> None:
@@ -30,17 +32,30 @@ class BaseEnvironment:
         pass
 
 
+@dataclasses.dataclass(frozen=True)
+class SyncEntry:
+    """terminal_backends.file_sync.SyncEntry (Hermes >= 1.0.6): what iter_sync_files returns."""
+    host_path: str
+    remote_path: str
+    skill_path: Optional[str] = None
+
+
 class FileSyncManager:
-    """Hermes's FileSyncManager as far as the plugin relies on it: uploads what it hasn't pushed
-    yet (all of it on a new instance), deletes what disappeared, swallows transport errors and
-    retries them next time."""
+    """Hermes's FileSyncManager (1.0.6) as far as the plugin relies on it: takes SyncEntry records
+    (refuses bare pairs), uploads what it hasn't pushed yet (all of it on a new instance) as
+    (host, remote) pairs, deletes what disappeared, swallows transport errors and retries them
+    next time."""
 
     def __init__(self, *, get_files_fn, upload_fn, delete_fn, bulk_upload_fn=None, **kwargs):
         self._get, self._bulk, self._delete = get_files_fn, bulk_upload_fn, delete_fn
         self._synced = set()
 
     def sync(self, *, force: bool = False):
-        current = list(self._get())
+        entries = list(self._get())
+        stray = next((e for e in entries if not isinstance(e, SyncEntry)), None)
+        if stray is not None:
+            raise TypeError(f"get_files_fn must return SyncEntry records, got {type(stray).__name__}")
+        current = [(e.host_path, e.remote_path) for e in entries]
         to_upload = [(h, r) for h, r in current if r not in self._synced]
         to_delete = sorted(self._synced - {r for _, r in current})
         try:
@@ -55,10 +70,13 @@ class FileSyncManager:
 
 _module("agent")
 _module("agent.terminal_env_provider", TerminalEnvironmentProvider=TerminalEnvironmentProvider)
+# BaseEnvironment by its published name; file_sync by its Hermes >= 1.0 name (the plugin falls back
+# to tools.environments.file_sync on 0.23.x).
 _module("tools")
 _module("tools.environments")
 _module("tools.environments.base", BaseEnvironment=BaseEnvironment)
-_module("tools.environments.file_sync", FileSyncManager=FileSyncManager,
+_module("terminal_backends")
+_module("terminal_backends.file_sync", FileSyncManager=FileSyncManager, SyncEntry=SyncEntry,
         iter_sync_files=lambda *a, **k: [],
         quoted_rm_command=lambda paths: "rm -f " + " ".join(shlex.quote(p) for p in paths))
 

@@ -21,6 +21,8 @@ import sys
 import threading
 from typing import Optional
 
+# The published plugin API name (hermes_cli/data/plugin_api.json). Since Hermes 1.0 it is an alias
+# of terminal_backends.environment, which is not part of that API.
 from tools.environments.base import BaseEnvironment
 
 from .files import REMOTE_HERMES, WORKDIR

@@ -4,6 +4,7 @@ import pytest
 
 from hermes_plugins.k8s_agent_sandbox import files   # loaded by conftest.py
 from fakes import FakeCluster, FakeSdk, Unreachable
+from terminal_backends.file_sync import SyncEntry   # conftest.py's stand-in
 
 A, B = "/root/.hermes/skills/a.md", "/root/.hermes/b.json"
 
@@ -33,7 +34,7 @@ def host(tmp_path):
 
 @pytest.fixture
 def hermes_files(host):
-    return files.HermesFiles(lambda: [(h, r) for r, h in host.items()])
+    return files.HermesFiles(lambda: [SyncEntry(h, r) for r, h in host.items()])
 
 
 def pod(cluster):
@@ -94,7 +95,7 @@ def test_a_failed_copy_is_retried_on_the_next_ensure(cluster, sandbox, hermes_fi
 
 def test_without_hermess_file_sync_commands_run_without_the_files(cluster, sandbox, monkeypatch, caplog):
     """A Hermes release that moves the private file_sync module: no copy, one warning, no error."""
-    monkeypatch.setattr(files, "FILE_SYNC_MISSING", "No module named 'tools.environments.file_sync'")
+    monkeypatch.setattr(files, "FILE_SYNC_MISSING", "No module named 'terminal_backends.file_sync'")
     monkeypatch.setattr(files, "_missing_warned", False)
     def no_commands(*a, **k):
         raise AssertionError("must not touch the sandbox")

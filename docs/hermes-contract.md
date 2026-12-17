@@ -1,6 +1,13 @@
 # The Hermes side: who owns what, and when `cleanup()` runs
 
-This plugin implements Hermes's terminal-backend interface. This page records how Hermes uses it, so changes to the plugin keep matching what Hermes expects. References are to [Hermes Agent](https://github.com/NousResearch/hermes-agent) **v0.23.3**; check them again when raising `requires_hermes`.
+This plugin implements Hermes's terminal-backend interface. This page records how Hermes uses it, so changes to the plugin keep matching what Hermes expects. References are to [Hermes Agent](https://github.com/NousResearch/hermes-agent) **v1.0.6**; check them again when raising `requires_hermes`.
+
+Hermes 1.0 moved the terminal backends from `tools/environments/` to `terminal_backends/` (with the lifecycle, process registry and credential-file code). `BaseEnvironment` keeps its published plugin-API name, `tools.environments.base` (an alias of `terminal_backends.environment` since 1.0), so the plugin imports it from there on every version. The file sync is not public API and has no alias: the plugin imports `terminal_backends.file_sync` and falls back to `tools.environments.file_sync` on 0.23.x.
+
+Hermes 1.0.6 changed two things this plugin relies on:
+
+- `iter_sync_files()` returns `SyncEntry` records instead of `(host_path, remote_path)` pairs, and `FileSyncManager` refuses bare pairs from `get_files_fn`. The plugin passes Hermes's own `iter_sync_files` straight through, so it gets the right shape on every version; the upload and delete callbacks still receive plain pairs and paths.
+- A cached environment is reused only when its `env_type` is the backend planned for the call (`_cached_env_on_backend` in `tools/terminal_tool.py`). Hermes sets `env_type` on every environment it creates, to `terminal.backend` (`k8s_agent_sandbox`), so the plugin's environments are reused as before. The plugin must not set `env_type` itself.
 
 ## Objects and ownership
 
@@ -14,8 +21,8 @@ Hermes knows nothing about Kubernetes. It sees two objects:
 | Holder (Hermes) | Where | Released |
 | --- | --- | --- |
 | `_active_environments[task_id]` | `tools/terminal_tool.py` | removed by `_unregister_env` / the idle reaper / eviction, **before** `cleanup()` is called |
-| `_file_ops_cache[task_id]` (`ShellFileOperations(env)`) | `tools/file_tools.py` | cleared together with the above |
-| `ProcessSession.env_ref` (background processes) | `tools/process_registry.py` | the session is settled as `lost` after `cleanup()`, but the record may keep the object alive |
+| `_file_ops_cache[task_id]` (`ShellFileOperations(env)`) | `tools/builtin/files/tool.py` | cleared together with the above |
+| `ProcessSession.env_ref` (background processes) | `terminal_backends/process_registry.py` | the session is settled as `lost` after `cleanup()`, but the record may keep the object alive |
 | local variables (a tool call in flight, the prompt probe) | e.g. `agent/prompt_builder.py` | when the call returns |
 
 The code is split along that line:
@@ -52,11 +59,11 @@ So everything this documentation calls per process is really **per loaded copy**
 
 ## When Hermes calls `cleanup()`
 
-Nearly all callers go through `_cleanup_env()` in `tools/terminal_tool_lifecycle.py`. Hermes passes `force_remove` only to backends whose `cleanup()` accepts it (Docker), so this plugin's `cleanup()` is always called without arguments.
+Nearly all callers go through `_cleanup_env()` in `terminal_backends/lifecycle.py`. Hermes passes `force_remove` only to backends whose `cleanup()` accepts it (Docker), so this plugin's `cleanup()` is always called without arguments.
 
 | Trigger | Hermes code | Notes |
 | --- | --- | --- |
-| **Idle reaper**, checked every 60 s | `_cleanup_thread_worker` → `_cleanup_inactive_envs(terminal.lifetime_seconds)` | Only if there's no activity for `lifetime_seconds`, no foreground call in flight (`_calls_in_flight`) and no running background process on the environment. Calls `stop_idle()` instead only for `sandbox:` (hosted) and Docker `:ws:` keys; session keys (`session:…`) get `cleanup()`. |
+| **Idle reaper**, checked every 60 s | `_cleanup_thread_worker` → `_cleanup_inactive_envs(terminal.lifetime_seconds)` | Only if there's no activity for `lifetime_seconds`, no foreground call in flight (`_calls_in_flight`) and no running background process on the environment. Calls `stop_idle()` instead only for `sandbox:` (hosted) keys and workspace keys whose environment has a `stop_idle()` (`_suspends_when_idle`); this plugin has none, so it always gets `cleanup()`. |
 | **End of every turn**, non-persistent only | `cleanup_task_resources` (`agent/chat_completion_helpers.py`) → `cleanup_vm` | Skipped when `is_persistent_env(task_id)`, which reads the environment's **`_persistent`** attribute. So with `container_persistent: false`, the plugin deletes the claim after each turn. |
 | **Session close**: `AIAgent.close()` | `_close_task_resources` (`agent/client_lifecycle.py`) → `cleanup_vm(session_id)` | TUI session teardown, gateway session eviction/reset, end of a cron job, a delegated sub-agent finishing, gateway shutdown. This is **not** a session delete. |
 | **Process exit** | `atexit` `_atexit_cleanup` (`tools/terminal_tool.py`) and gateway shutdown (`gateway/run_shutdown.py`) → `cleanup_all_environments` | Doesn't happen on SIGKILL, OOM or node loss. The orphan sweep covers those. |
@@ -66,7 +73,7 @@ Nearly all callers go through `_cleanup_env()` in `tools/terminal_tool_lifecycle
 | **Sandbox image switch** | `hermes_cli/sandbox_image_switch.py` → `_evict_environment_for_task` | Docker-oriented, but reaches any backend. |
 | **Garbage collection** | `BaseEnvironment.__del__` → `cleanup()` | Why `cleanup()` must be idempotent. |
 
-So `cleanup()` runs many times over a session's life, possibly from different threads, and Hermes never "un-cleans" an environment. The next use is always a new `create_environment()` call. The session's end for good is a separate signal: the `on_session_delete` hook. With `reason="archive"`, the plugin keeps the sandbox.
+So `cleanup()` runs many times over a session's life, possibly from different threads, and Hermes never "un-cleans" an environment. The next use is always a new `create_environment()` call. The session's end for good is a separate signal: the `on_session_delete` hook. With `reason="archive"` (the session is hidden, still resumable) and `reason="profile_repair"` (`hermes sessions repair-profiles` moved it to another profile under the same id, and claims are named by session id alone), the plugin keeps the sandbox; every other reason deletes it.
 
 ## What `cleanup()` must do
 

@@ -28,7 +28,7 @@ The plugin registers as `k8s_agent_sandbox`, so Hermes uses it with `terminal.ba
 | Kubernetes | any current release | Hermes must run **inside** the cluster (the plugin uses the in-cluster ServiceAccount). |
 | gVisor | | A `RuntimeClass` for gVisor (`runsc`) on the nodes that run sandboxes. The only sandbox runtime tested and supported so far (see below). |
 | Agent Sandbox | v1.0.12 | Controller **and** extensions (`sandbox-with-extensions.yaml`). |
-| Hermes Agent | ≥ 0.23.0 | Tested with v0.23.3. |
+| Hermes Agent | ≥ 0.23.0 | Tested with v0.23.3; checked against the v1.0.6 source (see [docs/hermes-contract.md](docs/hermes-contract.md)). |
 | Storage | | A StorageClass for the per-sandbox volume (e.g. `local-path`). |
 | NetworkPolicy | optional | A CNI that enforces NetworkPolicy, if you want to isolate the sandboxes (recommended). |
 
@@ -190,7 +190,7 @@ Hibernation with memory kept is not supported: the SDK only offers it as a GKE e
 - **Created** on the session's first tool call.
 - **Suspended** when Hermes cleans up the environment, or by the orphan sweep.
 - **Resumed** when the session is used again, with its files.
-- **Kept** when a session is archived (archived sessions stay resumable).
+- **Kept** when a session is archived (archived sessions stay resumable) or moved to another profile by `hermes sessions repair-profiles` (same session id).
 - **Deleted**, with its volume, when Hermes deletes or prunes the session, and at the latest `K8S_AGENT_SANDBOX_MAX_IDLE` after a Hermes process last held it. Every heartbeat moves the claim's `spec.lifecycle.shutdownTime` forward, so a session in use never reaches it. This is independent of the orphan sweep: either can be turned off without the other.
 
 ### The Hermes side
@@ -209,7 +209,7 @@ That installs the plugin's dependencies into `.venv` and adds pytest just for th
 
 ## Limitations
 
-- **Copying Hermes's files uses internal Hermes code.** Which files go into `/root/.hermes`, and keeping them in step, comes from Hermes's `tools.environments.file_sync`, the code its own remote backends use. It is not part of Hermes's public plugin API, so `hermes plugins validate` warns about it, and a Hermes release may change it. If it disappears, the plugin still loads and runs commands, but without Hermes's skills, cache and credential files in the sandbox, and logs a warning once per process. Check that the files still arrive after each Hermes upgrade (`ls /root/.hermes` in a sandbox).
+- **Copying Hermes's files uses internal Hermes code.** Which files go into `/root/.hermes`, and keeping them in step, comes from Hermes's `terminal_backends.file_sync` (`tools.environments.file_sync` before Hermes 1.0), the code its own remote backends use. It is not part of Hermes's public plugin API, so `hermes plugins validate` warns about it, and a Hermes release may change it. If it disappears, the plugin still loads and runs commands, but without Hermes's skills, cache and credential files in the sandbox, and logs a warning once per process. Check that the files still arrive after each Hermes upgrade (`ls /root/.hermes` in a sandbox).
 
 - **Bot Desktop state is per profile in Hermes, but sandboxes are per session.** Inside a session, the browser and computer_use use that session's sandbox and desktop. But when the gateway looks at "the" desktop outside any session (Desktop pane, status, idle auto-stop), it uses task `default` and creates an extra sandbox, `hermes-default-<hash>`, with no screen and no session label. So the Desktop pane doesn't show a session's screen. That sandbox is suspended like any other and deleted `K8S_AGENT_SANDBOX_MAX_IDLE` after its last use.
 - Each stream or probe starts a Python process (about 0.2 s per round trip), and Bot Desktop runs several probes when it starts.
