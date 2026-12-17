@@ -82,7 +82,7 @@ What the pieces must provide, if you write your own:
 
 ```bash
 repo=https://github.com/joshdev-de/hermes-plugin-k8s-agent-sandbox.git
-sha=$(git ls-remote "$repo" 'refs/tags/v0.1.0^{}' | cut -f1)   # the release's commit
+sha=$(git ls-remote "$repo" 'refs/tags/v0.1.1^{}' | cut -f1)   # the release's commit
 hermes plugins install "$repo" --ref "$sha" --yes-deps --enable
 ```
 
