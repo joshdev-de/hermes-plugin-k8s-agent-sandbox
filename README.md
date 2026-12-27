@@ -2,7 +2,7 @@
 
 A terminal backend for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that runs Hermes's terminal, file and code-execution tools in [Kubernetes Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) pods: **one gVisor sandbox per Hermes session**, claimed from a warm pool.
 
-Hermes keeps its memory, sessions, model keys and ServiceAccount. Model-written commands only ever run in a sandbox, which has no Kubernetes API access and none of Hermes's keys.
+Hermes keeps its memory, sessions, model keys and ServiceAccount. Commands sent through this backend run in a sandbox without Kubernetes API access. **File sync can expose configured credential files to sandbox commands.**
 
 ```
 Hermes pod (namespace hermes)                      sandbox namespace (hermes-sandboxes)
@@ -17,9 +17,11 @@ The plugin registers as `k8s_agent_sandbox`, so Hermes uses it with `terminal.ba
 - A sandbox per session, with its own persistent `/workspace` and `/root` volume. A resumed session gets its sandbox and files back.
 - Output streams into Hermes as it is produced; interrupts and timeouts kill the command's whole process tree.
 - Streams (`exec_prefix`) for long-lived processes, Bot Desktop, computer_use and the browser, over sandboxd's gRPC API. No `kubectl` and no `pods/exec` permission needed.
-- Hermes's skills, cache and credential files are copied into the sandbox (one way, never persisted), as the Docker backend mounts them.
+- One-way sync of Hermes's skills, cache and credential files is on in single-pool mode and off by default with profile policies.
 - Idle sandboxes are suspended (pod deleted, volume kept) and resumed on next use. An orphan sweep catches sandboxes left behind by a Hermes process that died.
 - Deleting a session in Hermes deletes its sandbox and volume.
+
+For shared gateways, see [profile policies](docs/profiles.md) for opt-in routing, admission limits and file sync off by default in policy mode. See the [Helm guide](docs/helm.md) for an alternative to the raw manifests.
 
 ## Prerequisites
 
@@ -37,6 +39,8 @@ The Python dependency `k8s-agent-sandbox[grpc]==1.0.12` is installed with the pl
 **Sandbox runtimes:** only gVisor is tested and supported for now. Agent Sandbox can run sandboxes with other runtimes too, such as Kata Containers, and the plugin may well work with them, but the example template and the security model here (commands run as root, isolated by gVisor's own kernel) assume gVisor. Support for other runtimes under Agent Sandbox can be added: requests and contributions are welcome as [issues](https://github.com/joshdev-de/hermes-plugin-k8s-agent-sandbox/issues) and pull requests.
 
 ## Setup
+
+**Shared gateways:** follow the [profile policy guide](docs/profiles.md) before applying anything. The example Deployment installs `v0.1.1`, which ignores `K8S_AGENT_SANDBOX_PROFILES` and copies credential files. Do not apply the example unchanged for a shared gateway.
 
 Example manifests for every step are in [`examples/kubernetes/`](examples/kubernetes/). They use the namespaces `hermes` (Hermes) and `hermes-sandboxes` (sandboxes), a Hermes ServiceAccount `hermes`, and a SandboxTemplate and warm pool `hermes-backend`, which match the plugin's defaults (see [Configuration](#configuration) to change them). Review them before applying, in particular the StorageClass, the image tags and the egress CIDRs.
 
@@ -78,17 +82,25 @@ What the pieces must provide, if you write your own:
 
 ### 3. Install the plugin in Hermes
 
-[`05-hermes-deployment.yaml`](examples/kubernetes/05-hermes-deployment.yaml) does this in an init container. To install it by hand instead:
+[`05-hermes-deployment.yaml`](examples/kubernetes/05-hermes-deployment.yaml) is a **single-pool** example. For policy mode, replace its tag lookup and fallback to an old install with a pinned install and revision check. Set `PLUGIN_REPO` to a trusted Git repository and `PLUGIN_SHA` to a reviewed, available 40-character commit SHA **that implements profile policies and disables host sync by default in policy mode**. If no such commit is available, do not roll out a shared gateway.
+
+For a fresh install, run this for each target profile with `HERMES_HOME` exported to its actual home. Stop rollout on any failure, including missing or mismatched install metadata:
 
 ```bash
-repo=https://github.com/joshdev-de/hermes-plugin-k8s-agent-sandbox.git
-sha=$(git ls-remote "$repo" 'refs/tags/v0.1.1^{}' | cut -f1)   # the release's commit
-hermes plugins install "$repo" --ref "$sha" --yes-deps --enable
+set -eu
+: "${HERMES_HOME:?}" "${PLUGIN_REPO:?}" "${PLUGIN_SHA:?}"
+hermes plugins install "$PLUGIN_REPO" --ref "$PLUGIN_SHA" --yes-deps --enable
+python3 - "$HERMES_HOME/plugins/.install-metadata.json" "$PLUGIN_SHA" <<'PY'
+import json, sys
+from pathlib import Path
+
+installed = json.loads(Path(sys.argv[1]).read_text())["k8s_agent_sandbox"]["revision"]
+if installed != sys.argv[2]:
+    raise SystemExit(f"unexpected sandbox plugin revision: {installed}")
+PY
 ```
 
-`--ref` takes only a full 40-character commit SHA, not a tag, so the first line looks up the commit of the release tag. Without `--ref`, Hermes installs the latest commit on `main`.
-
-Restart Hermes afterwards.
+`--ref` takes a full commit SHA, not a tag. For an existing installation, verify the revision even if installation was skipped. The manifest version alone is not proof of policy support. Complete configuration and [pre-rollout checks](docs/profiles.md#verify-before-rollout) before starting a shared gateway.
 
 ### 4. Configure Hermes
 
@@ -124,6 +136,7 @@ Environment variables of the Hermes process, read once per loaded copy of the pl
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `K8S_AGENT_SANDBOX_WARMPOOL` | `hermes-backend` | SandboxWarmPool to claim from |
+| `K8S_AGENT_SANDBOX_PROFILES` | unset | absolute path to a [profile allowlist](docs/profiles.md); overrides namespace and warm pool per profile |
 | `K8S_AGENT_SANDBOX_NAMESPACE` | `hermes-sandboxes` | namespace of the warm pool and claims |
 | `K8S_AGENT_SANDBOX_CONNECTION` | `in-cluster-service` | `in-cluster-service` (sandbox Service DNS) or `in-cluster-pod-ip` |
 | `K8S_AGENT_SANDBOX_MAX_IDLE` | `2592000` (30 days) | seconds after a Hermes process last held a claim until the controller deletes it, volume included; `0` = off (an existing deadline is removed when the claim is next held), minimum 3600 |
@@ -146,7 +159,7 @@ Hermes's terminal-backend interface (`TerminalEnvironmentProvider`) asks for an 
    - **Safety net:** a command still running 30 s past its timeout is killed by the plugin itself.
    - **Stdin:** Hermes embeds stdin as a heredoc; otherwise stdin is `/dev/null`, so a command reading it gets EOF instead of hanging.
    - Background jobs (`nohup … &`) outlive a command that exits normally, as with `docker exec`;
-3. copies Hermes's files into the sandbox (see [Hermes's files](#hermess-files-in-the-sandbox));
+3. copies Hermes's files into the sandbox if sync is enabled (see [Hermes's files](#hermess-files-in-the-sandbox));
 4. on cleanup, keeps the claim for sessions (`container_persistent: true`) and suspends its sandbox, or deletes the claim for Hermes's short internal probes.
 
 It connects to each sandbox's Service directly, so no sandbox-router is needed.
@@ -166,20 +179,22 @@ The bridge depends on a generated part of the SDK (`k8s_agent_sandbox/_proto`) t
 
 ### Hermes's files in the sandbox
 
+With [profile policies](docs/profiles.md), file sync is disabled unless the route sets `sync_files: true`. With sync off, the plugin clears stale files from the sandbox's `/root/.hermes` on acquisition and resume and probes the pod before commands without enumerating host files.
+
 The Docker backend mounts credential files (registered by skills or config), the skills directories and cache directories into the container. Remote backends copy the same files with Hermes's `FileSyncManager`. The plugin does the same, into `/root/.hermes`:
 
-- **Full copy** when an environment starts, and whenever the sandbox pod has restarted (the `emptyDir` then comes back empty; the plugin leaves a marker file after each full copy and checks for it before every command). The set goes over as one gzipped tar, staged under `/workspace` and deleted after unpacking.
+- **Full copy** when an environment starts, and whenever the sandbox pod has restarted (the `emptyDir` then comes back empty; the plugin leaves a marker file after each full copy and checks for it before every command). The set goes over as one gzipped tar.
 - **Incremental** before each command: changed and new files are sent, deleted ones removed.
 - **One way:** nothing flows back to Hermes. The sandbox can modify its copies, but the next full copy resets them.
-- **Never persisted:** the copies, including credential files, never land on the volume.
+- **Storage exposure:** `/root/.hermes` is temporary. Policy sync streams the archive to `tar` over the sandboxd stdio bridge and refuses to run commands if the transfer fails. Single-pool mode still stages the archive on the persistent `/workspace` volume, where an interrupted transfer or failed cleanup can leave credentials. Keep sync disabled on untrusted routes; treat volumes and backups from sync-enabled routes as sensitive.
 
 ### Idle sandboxes sleep
 
 Agent Sandbox can suspend a sandbox: `spec.operatingMode: Suspended` deletes the pod and keeps the Sandbox, its Service name and its volume; `Running` starts a fresh pod on the same volume.
 
 - **Suspend on cleanup:** Hermes cleans up an environment from its idle reaper (no command and no background process for `terminal.lifetime_seconds`), at the end of a session, and at process exit. For a persistent task the plugin then suspends the sandbox, freeing the pod and anything running in it (desktop, Chromium). Set `K8S_AGENT_SANDBOX_SUSPEND_IDLE=false` to keep pods running instead.
-- **Orphan sweep:** a Hermes process that dies without cleaning up leaves its sandboxes running. Every claim a Hermes process holds gets its heartbeat annotation refreshed, from the environment's start until Hermes cleans it up, whether or not commands run. A sweep in each Hermes process (one per loaded copy of the plugin, e.g. per profile, on the same thread as the heartbeat; stopped when Hermes unloads that copy; see [`docs/hermes-contract.md`](docs/hermes-contract.md#how-many-copies-of-the-plugin-a-process-runs)) suspends running sandboxes of the plugin's claims whose heartbeat is older than `K8S_AGENT_SANDBOX_ORPHAN_IDLE`. Warm-pool sandboxes have no claim and are never touched.
-- **Resume:** when an environment starts on a suspended claim, the plugin refreshes the heartbeat, sets the Sandbox to `Running` and waits for it to be ready (`K8S_AGENT_SANDBOX_RESUME_TIMEOUT`). Hermes's files are then copied in as after any pod restart. In practice a resume adds a few seconds to the first command.
+- **Orphan sweep:** each manager refreshes held claims' heartbeats even when idle and suspends running sandboxes whose heartbeat is older than `K8S_AGENT_SANDBOX_ORPHAN_IDLE`. Warm spares have no claim and are never touched. In policy mode each loaded plugin copy starts a sweep lazily per route, not for the whole allowlist. After a restart, a route that no copy resolves may have no sweeper. See [profile policies](docs/profiles.md#what-is-limited).
+- **Resume:** when an environment starts on a suspended claim, the plugin refreshes the heartbeat, sets the Sandbox to `Running` and waits for it to be ready (`K8S_AGENT_SANDBOX_RESUME_TIMEOUT`). If sync is enabled, Hermes's files are then copied in as after any pod restart. In practice a resume adds a few seconds to the first command.
 - **Suspended while in use:** several Hermes processes can share a claim (the gateway and a `hermes chat` on the same task), and one's cleanup suspends it for the other. The other's next command notices, resumes the sandbox and runs.
 - **What survives:** `/root` and `/workspace`. Lost, as after any pod restart: processes and installed system packages.
 
@@ -209,9 +224,8 @@ That installs the plugin's dependencies into `.venv` and adds pytest just for th
 
 ## Limitations
 
-- **Copying Hermes's files uses internal Hermes code.** Which files go into `/root/.hermes`, and keeping them in step, comes from Hermes's `terminal_backends.file_sync` (`tools.environments.file_sync` before Hermes 1.0), the code its own remote backends use. It is not part of Hermes's public plugin API, so `hermes plugins validate` warns about it, and a Hermes release may change it. If it disappears, the plugin still loads and runs commands, but without Hermes's skills, cache and credential files in the sandbox, and logs a warning once per process. Check that the files still arrive after each Hermes upgrade (`ls /root/.hermes` in a sandbox).
+- **Copying Hermes's files uses internal Hermes code.** Which files go into `/root/.hermes`, and keeping them in step, comes from Hermes's `terminal_backends.file_sync` (`tools.environments.file_sync` before Hermes 1.0), the code its own remote backends use. It is not part of Hermes's public plugin API, so `hermes plugins validate` warns about it, and a Hermes release may change it. If it disappears, legacy mode logs a warning and runs without copies. A policy that explicitly requests sync instead blocks command preparation. Policies also block on a failed remote cleanup or transfer callback, and refuse to sync under a different bound profile. Check that the files still arrive after each Hermes upgrade (`ls /root/.hermes` in a sandbox).
 
 - **Bot Desktop state is per profile in Hermes, but sandboxes are per session.** Inside a session, the browser and computer_use use that session's sandbox and desktop. But when the gateway looks at "the" desktop outside any session (Desktop pane, status, idle auto-stop), it uses task `default` and creates an extra sandbox, `hermes-default-<hash>`, with no screen and no session label. So the Desktop pane doesn't show a session's screen. That sandbox is suspended like any other and deleted `K8S_AGENT_SANDBOX_MAX_IDLE` after its last use.
 - Each stream or probe starts a Python process (about 0.2 s per round trip), and Bot Desktop runs several probes when it starts.
 - A stream started right after another process suspended the sandbox, before any command repaired it, fails once; the next command resumes the sandbox.
-

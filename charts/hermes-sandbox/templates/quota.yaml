@@ -1,0 +1,18 @@
+{{- if .Values.quota.enabled }}
+{{- if gt (int .Values.replicas) (int .Values.quota.pods) }}
+{{- fail "quota.pods must cover all warm replicas" }}
+{{- end }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  hard:
+    pods: {{ .Values.quota.pods | quote }}
+    count/sandboxclaims.extensions.agents.x-k8s.io: {{ .Values.quota.claims | quote }}
+    requests.cpu: {{ .Values.quota.requests.cpu | quote }}
+    requests.memory: {{ .Values.quota.requests.memory | quote }}
+    limits.cpu: {{ .Values.quota.limits.cpu | quote }}
+    limits.memory: {{ .Values.quota.limits.memory | quote }}
+{{- end }}

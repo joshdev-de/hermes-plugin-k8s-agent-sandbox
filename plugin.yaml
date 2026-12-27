@@ -6,10 +6,10 @@ description: >-
   Terminal backend (terminal.backend: k8s_agent_sandbox) that runs Hermes's terminal, file and
   code-execution tools in Kubernetes Agent Sandbox pods, one gVisor sandbox per session.
   Disclosure: only works with Hermes running inside a Kubernetes cluster. Uses Hermes's in-cluster
-  ServiceAccount to create, patch and delete SandboxClaims and patch Sandboxes in one namespace.
+  ServiceAccount to create, patch and delete SandboxClaims and patch Sandboxes in configured namespaces.
   Connects over the cluster network to each sandbox's sandboxd (REST and gRPC). Runs a background
-  thread for claim heartbeats and an orphan sweep. Copies Hermes's skills, cache and configured
-  credential files into the sandbox (one way, never persisted). Hermes launches a bundled helper
+  thread per manager for heartbeats and orphan sweeps. Copies skills, cache and configured
+  credentials into the sandbox (off by default with profile policies). Hermes launches a bundled helper
   process (stdio_bridge.py) for streams. Needs plugins.isolation: in_process.
 author: joshdev-de
 license: MIT

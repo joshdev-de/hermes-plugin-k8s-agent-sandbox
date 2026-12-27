@@ -7,13 +7,14 @@ non-persistent → claim deleted, idempotent, never raising once the sandbox is 
 
 import gc
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
+import hermes_plugins.k8s_agent_sandbox as plugin  # loaded by conftest.py, as Hermes loads it
 import pytest
-
-import hermes_plugins.k8s_agent_sandbox as plugin          # loaded by conftest.py, as Hermes loads it
+from fakes import FakeCluster, FakeSdk
 from hermes_plugins.k8s_agent_sandbox import environment, files, sandboxes
 from hermes_plugins.k8s_agent_sandbox.settings import Settings
-from fakes import FakeCluster, FakeSdk
 
 TASK = "session:cli:abc123"
 CLAIM = sandboxes.claim_name(TASK)
@@ -90,6 +91,170 @@ def test_a_dropped_environment_is_collected(pool):
     ref = weakref.ref(create())
     gc.collect()
     assert ref() is None
+
+
+@pytest.fixture
+def limited_pool(cluster, monkeypatch):
+    settings = Settings(profile="reports", max_active=1, sync_files=False)
+    pool = sandboxes.Sandboxes(cluster, FakeSdk(cluster), settings, files=files.RemoteOnlyFiles, interval=0)
+    monkeypatch.setattr(plugin, "_sandboxes", lambda: pool)
+    return pool
+
+
+def test_cleanup_refuses_new_bridges_while_reaping(limited_pool, monkeypatch):
+    env = create()
+    stopping, proceed = Event(), Event()
+
+    def stop_all():
+        stopping.set()  # Hermes has already cleared the process table
+        proceed.wait(5)
+
+    monkeypatch.setattr(environment, "_bridge_paths", [])
+    monkeypatch.setattr(environment.BaseEnvironment, "start_process", lambda *args: None, raising=False)
+    monkeypatch.setattr(env, "stop_all_processes", stop_all)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        cleanup = executor.submit(env.cleanup)
+        try:
+            assert stopping.wait(2)
+            assert env.exec_prefix() is None
+            with pytest.raises(RuntimeError, match="clean"):
+                env.start_process("late", ["cat"])
+        finally:
+            proceed.set()
+        cleanup.result(timeout=2)
+
+
+@pytest.mark.parametrize("method, args", [
+    ("start_process", ("service", ["cat"])),
+    ("stop_process", ("service",)),
+    ("stop_all_processes", ()),
+])
+def test_cleanup_drains_process_calls_before_returning_capacity(limited_pool, monkeypatch, method, args):
+    env = create()
+    busy, proceed = Event(), Event()
+
+    def process_call(self, *args):
+        if not busy.is_set():  # cleanup's own stop_all_processes sees an empty table
+            busy.set()
+            assert proceed.wait(5)
+
+    monkeypatch.setattr(environment.BaseEnvironment, method, process_call, raising=False)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        process = executor.submit(getattr(env, method), *args)
+        try:
+            assert busy.wait(2)
+            cleanup = executor.submit(env.cleanup)
+            with pytest.raises(TimeoutError):
+                cleanup.result(timeout=0.1)
+            with pytest.raises(TimeoutError, match="capacity"):
+                limited_pool.acquire("other", persistent=True)
+        finally:
+            proceed.set()
+        process.result(timeout=2)
+        cleanup.result(timeout=2)
+    limited_pool.acquire("other", persistent=True).release()
+
+
+def test_cleanup_from_stream_target_is_deferred_until_start_unwinds(limited_pool, monkeypatch):
+    env = create()
+    targets = []
+
+    def stream_target():
+        env.cleanup()  # Hermes is still holding its non-reentrant process-table lock
+        targets.append(env._lease.held)
+        return "10.0.0.7:8080"
+
+    monkeypatch.setattr(environment, "_bridge_paths", [])
+    monkeypatch.setattr(env._lease, "stream_target", stream_target)
+    monkeypatch.setattr(environment.BaseEnvironment, "start_process",
+                        lambda self, *args: self.exec_prefix(), raising=False)
+    assert env.start_process("service", ["cat"]) is None
+    assert targets == [True]
+    assert not env._lease.held
+
+
+def test_cyclic_environment_keeps_capacity_through_process_and_claim_cleanup(limited_pool, cluster, monkeypatch):
+    pool = limited_pool
+    calls = []
+    stopping, stopped, closing, closed = Event(), Event(), Event(), Event()
+    env = create()
+    claim = env._lease.claim
+    handle = pool._sdk.handle(claim)
+    close = handle.close_connection
+
+    def stop_processes():
+        calls.append("processes")
+        stopping.set()
+        stopped.wait(5)
+
+    def close_connection():
+        calls.append("claim")
+        closing.set()
+        closed.wait(5)
+        close()
+
+    env.stop_all_processes = stop_processes  # monkeypatching the instance would keep it alive
+    monkeypatch.setattr(handle, "close_connection", close_connection)
+    # The offline BaseEnvironment stub omits Hermes's __del__. Model its worker handoff,
+    # delaying cleanup until after GC has called every weakref callback.
+    gc.collect()
+    pending = []
+    monkeypatch.setattr(environment.BaseEnvironment, "__del__", lambda self: pending.append(self.cleanup),
+                        raising=False)
+    env.cycle = env
+    ref = weakref.ref(env._lease)
+    del env
+    gc.collect()
+    assert ref() is None
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            cleanup = pending.pop()
+            first = executor.submit(cleanup)
+            assert stopping.wait(2)
+            second = executor.submit(cleanup)
+            assert calls == ["processes"] and not handle.closed
+            assert pool._held_here(claim)  # still visible to the heartbeat and sweep
+            with pytest.raises(TimeoutError, match="capacity"):
+                pool.acquire("other", persistent=True)
+            stopped.set()
+            assert closing.wait(2)
+            with pytest.raises(TimeoutError, match="capacity"):
+                pool.acquire("other", persistent=True)
+        finally:
+            stopped.set()
+            closed.set()
+        first.result(timeout=2)
+        second.result(timeout=2)
+    assert calls == ["processes", "claim"] and handle.closed
+    assert cluster.mode_of(claim) == "Suspended"
+    pool.acquire("other", persistent=True).release()
+
+
+@pytest.mark.parametrize("delete_first", [True, False])
+def test_session_delete_waits_for_process_cleanup_to_return_capacity(limited_pool, monkeypatch, delete_first):
+    env = create()
+    stopping, proceed = Event(), Event()
+
+    def stop_processes():
+        stopping.set()
+        proceed.wait(5)
+
+    monkeypatch.setattr(env, "stop_all_processes", stop_processes)
+    if delete_first:
+        assert limited_pool.delete_session("abc123") == [env._lease.claim]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        cleanup = executor.submit(env.cleanup)
+        try:
+            assert stopping.wait(2)
+            if not delete_first:
+                assert limited_pool.delete_session("abc123") == [env._lease.claim]
+            assert not env._lease.held
+            with pytest.raises(TimeoutError, match="capacity"):
+                limited_pool.acquire("other", persistent=True)
+        finally:
+            proceed.set()
+        cleanup.result(timeout=2)
+    limited_pool.acquire("other", persistent=True).release()
 
 
 # --- Commands and streams --------------------------------------------------------------------------

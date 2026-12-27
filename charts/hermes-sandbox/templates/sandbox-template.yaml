@@ -1,0 +1,103 @@
+{{- if contains "." .Release.Name }}
+{{- fail "use a DNS label without dots for the release name" }}
+{{- end }}
+{{- if eq .Release.Namespace .Values.gateway.namespace }}
+{{- fail "use a dedicated sandbox namespace separate from gateway.namespace" }}
+{{- end }}
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  service: true                            # stable DNS name per sandbox (SDK in-cluster mode)
+  networkPolicyManagement: Managed
+  networkPolicy:
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: {{ .Values.gateway.namespace | quote }}
+            podSelector:
+              matchLabels: {{ .Values.gateway.podLabels | default (dict "app" "hermes") | toJson }}
+        ports:
+          - { port: 8080, protocol: TCP }
+          - { port: 9090, protocol: TCP }
+    egress:
+      - to:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+            podSelector: { matchLabels: { k8s-app: kube-dns } }
+        ports:
+          - { port: 53, protocol: UDP }
+          - { port: 53, protocol: TCP }
+  envVarsInjectionPolicy: Disallowed       # per-claim env would bypass the warm pool
+  volumeClaimTemplatesPolicy: Disallowed   # per-claim volumes would bypass the warm pool too
+  # One volume per sandbox, deleted together with its claim.
+  volumeClaimTemplates:
+    - metadata:
+        name: sandbox-data
+      spec:
+        accessModes: [{{ .Values.storage.accessMode | quote }}]
+        {{- with .Values.storage.className }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources: { requests: { storage: {{ .Values.storage.size | quote }} } }
+  podTemplate:
+    spec:
+      runtimeClassName: gvisor
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{ . | toJson }}
+      {{- end }}
+      automountServiceAccountToken: false  # sandboxes get no Kubernetes API access
+      restartPolicy: OnFailure
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        - name: install-sandboxd
+          image: {{ .Values.sandboxdImage | quote }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          command: ["/bin/sh", "-c", "cp /usr/local/bin/sandboxd /sandboxd-bin/sandboxd"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: sandboxd-bin, mountPath: /sandboxd-bin }
+      containers:
+        - name: hermes-backend
+          image: {{ .Values.image | quote }}
+          command:
+            - /sandboxd-bin/sandboxd
+            - --root-dir=/workspace
+            - --rest-port=8080
+            - --grpc-port=9090
+          env:
+            - { name: HOME, value: /root }
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+              add: [DAC_OVERRIDE, CHOWN, FOWNER, SETUID, SETGID]
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          ports:
+            - { name: rest, containerPort: 8080 }   # file API + health
+            - { name: grpc, containerPort: 9090 }   # process API
+          readinessProbe:
+            httpGet: { path: /v1/health, port: 8080 }
+          volumeMounts:
+            - { name: sandboxd-bin, mountPath: /sandboxd-bin, readOnly: true }
+            - { name: sandbox-data, mountPath: /workspace, subPath: workspace }
+            - { name: sandbox-data, mountPath: /root, subPath: home }
+            - { name: hermes-files, mountPath: /root/.hermes }   # filled by the plugin, never persisted
+            - { name: tmp, mountPath: /tmp }
+            - { name: var-tmp, mountPath: /var/tmp }
+      volumes:
+        - name: sandboxd-bin
+          emptyDir: {}
+        - name: hermes-files
+          emptyDir: { sizeLimit: 1Gi }
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 512Mi }
+        - name: var-tmp
+          emptyDir: { medium: Memory, sizeLimit: 256Mi }

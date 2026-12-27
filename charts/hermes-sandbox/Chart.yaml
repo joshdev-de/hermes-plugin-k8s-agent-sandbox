@@ -1,0 +1,4 @@
+apiVersion: v2
+name: hermes-sandbox
+description: One gVisor workload class for the Hermes Kubernetes Agent Sandbox backend
+version: 0.1.0
