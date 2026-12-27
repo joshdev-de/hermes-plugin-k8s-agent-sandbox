@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "sandboxdImage", "replicas", "gateway", "storage", "resources", "quota"],
+  "definitions": {
+    "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63},
+    "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+    "quantity": {
+      "type": ["string", "integer"], "minimum": 1,
+      "pattern": "^([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)([numkMGTPE]|[KMGTPE]i)?$"
+    },
+    "compute": {
+      "type": "object", "additionalProperties": false, "required": ["cpu", "memory"],
+      "properties": {
+        "cpu": {"$ref": "#/definitions/quantity"},
+        "memory": {"$ref": "#/definitions/quantity"}
+      }
+    }
+  },
+  "properties": {
+    "image": {"type": "string", "pattern": "^\\S+$"},
+    "sandboxdImage": {"type": "string", "pattern": "^\\S+$"},
+    "replicas": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "nodeSelector": {"$ref": "#/definitions/labels"},
+    "gateway": {
+      "type": "object", "additionalProperties": false, "required": ["namespace", "serviceAccount", "podLabels"],
+      "properties": {
+        "namespace": {"$ref": "#/definitions/name"},
+        "serviceAccount": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$", "maxLength": 253},
+        "podLabels": {"$ref": "#/definitions/labels"}
+      }
+    },
+    "storage": {
+      "type": "object", "additionalProperties": false, "required": ["accessMode", "size"],
+      "properties": {
+        "className": {"type": "string"},
+        "accessMode": {"enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]},
+        "size": {"$ref": "#/definitions/quantity"}
+      }
+    },
+    "resources": {
+      "type": "object", "additionalProperties": false, "required": ["requests", "limits"],
+      "properties": {
+        "requests": {"$ref": "#/definitions/compute"},
+        "limits": {"$ref": "#/definitions/compute"}
+      }
+    },
+    "quota": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "pods", "claims", "requests", "limits"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "pods": {"type": "integer", "minimum": 1},
+        "claims": {"type": "integer", "minimum": 1},
+        "requests": {"$ref": "#/definitions/compute"},
+        "limits": {"$ref": "#/definitions/compute"}
+      }
+    }
+  }
+}

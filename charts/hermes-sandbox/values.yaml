@@ -1,0 +1,28 @@
+# Match the Hermes version and the Agent Sandbox controller/SDK respectively.
+image: nousresearch/hermes-sandbox:v0.23.3-desktop
+sandboxdImage: registry.k8s.io/agent-sandbox/sandboxd:v1.0.12
+replicas: 1  # unclaimed warm sandboxes
+nodeSelector: {}
+
+# Applied to both the init container and the sandbox container.
+resources:
+  requests: { cpu: 100m, memory: 256Mi }
+  limits: { cpu: "2", memory: 4Gi }
+
+# Namespace-wide, including unclaimed warm pods and suspended claims.
+quota:
+  enabled: false
+  pods: 8
+  claims: 32
+  requests: { cpu: "4", memory: 8Gi }
+  limits: { cpu: "16", memory: 32Gi }
+
+storage:
+  className: ""  # omit storageClassName to use the cluster default
+  accessMode: ReadWriteOnce
+  size: 20Gi
+
+gateway:
+  namespace: hermes
+  serviceAccount: hermes
+  podLabels: {}  # empty uses {app: hermes}; otherwise match exactly the supplied keys

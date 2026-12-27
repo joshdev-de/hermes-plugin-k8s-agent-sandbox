@@ -6,8 +6,8 @@ sandboxd; Hermes itself, its memory and its keys stay in the Hermes pod.
 
 Modules:
   __init__.py     what the plugin owns, once per loaded copy of this module: register(), the
-                  provider, the session-delete hook and the copy's Sandboxes, which sweeps from
-                  register() until the copy is unloaded. A process may load several copies (one
+                  provider, the session-delete hook and its Sandboxes managers, sweeping from
+                  each manager's first use until unload. A process may load several copies (one
                   per profile, a new one per plugin reload), each with its own globals:
                   docs/hermes-contract.md
   environment.py  what Hermes owns: one AgentSandboxEnvironment per active period of a task,
@@ -32,7 +32,7 @@ Lifecycle of a session's sandbox:
     net against claims nothing else deletes).
 
 Requires Hermes to run inside the cluster, with a ServiceAccount allowed to create/get/list/patch/
-delete SandboxClaims and get/list/patch Sandboxes in that namespace
+delete SandboxClaims and get/list/patch Sandboxes in each configured namespace
 (see README.md, "Cluster requirements").
 
 Suspending loses what lives only in the pod: processes (desktop, Chromium, background jobs),
@@ -69,41 +69,72 @@ _sandboxes_lock = threading.Lock()
 _sandboxes_instance: Optional[Sandboxes] = None
 
 
+_profiles: dict[str, settings.Settings] | None = None
+_routed: dict[str, Sandboxes] = {}
+
+
+def _current_profile() -> str | None:
+    # Resolve at call time: a multiplexed gateway can switch profiles between turns.
+    # Never infer access from the command, cwd, task id or the process environment alone.
+    from hermes_cli.profiles import current_profile_name
+
+    return current_profile_name()
+
+
+def _files_for(current: settings.Settings):
+    from .files import HermesFiles, RemoteOnlyFiles
+
+    if not current.sync_files:
+        return RemoteOnlyFiles
+    if current.profile:
+        return lambda: HermesFiles(owner_matches=lambda: _current_profile() == current.profile)
+    return HermesFiles
+
+
+def _new_pool(current: settings.Settings) -> Sandboxes:
+    from k8s_agent_sandbox import SandboxClient, SandboxdInClusterConnectionConfig
+    from kubernetes import client, config
+
+    config.load_incluster_config()
+    return Sandboxes(
+        client.CustomObjectsApi(),
+        SandboxClient(connection_config=SandboxdInClusterConnectionConfig(mode=current.connection)),
+        current,
+        files=_files_for(current),
+    )
+
+
 def _sandboxes() -> Sandboxes:
-    """This copy's Sandboxes, on the in-cluster ServiceAccount, with the settings read now
-    (created once per loaded copy; ``_unload`` lets go of it).
-
-    Every Lease holds the Sandboxes it came from, so after a reload the old copy's environments
-    keep theirs (and their heartbeats) until Hermes cleans them up.
-    """
-    global _sandboxes_instance
+    """Cache one manager per routed profile (one total without a policy), per plugin copy."""
+    global _sandboxes_instance, _profiles
     with _sandboxes_lock:
-        if _sandboxes_instance is None:
-            from k8s_agent_sandbox import SandboxClient, SandboxdInClusterConnectionConfig
-            from kubernetes import client, config
-
-            from .files import HermesFiles
-
-            config.load_incluster_config()
-            current = settings.Settings.from_env()
-            _sandboxes_instance = Sandboxes(
-                client.CustomObjectsApi(),
-                SandboxClient(connection_config=SandboxdInClusterConnectionConfig(mode=current.connection)),
-                current,
-                files=HermesFiles,
-            )
-        return _sandboxes_instance
+        if _sandboxes_instance is not None:
+            return _sandboxes_instance
+        if _profiles is None:
+            _profiles = settings.Settings.profiles()
+        if _profiles is None:
+            _sandboxes_instance = _new_pool(settings.Settings.from_env())
+            return _sandboxes_instance
+        name = _current_profile()
+        if not name or name not in _profiles:
+            raise PermissionError("no sandbox route for the bound Hermes profile")
+        if name not in _routed:
+            pool = _new_pool(_profiles[name])
+            pool.start_sweeping()
+            _routed[name] = pool
+        return _routed[name]
 
 
 def _unload() -> None:
-    """``ctx.on_unload``: this copy stops sweeping and lets go of its Sandboxes. Its environments,
-    still in Hermes's cache after a reload, hold their Leases and through them the Sandboxes, which
-    keeps heartbeating their claims until Hermes cleans them up and is then collected; the next
-    copy sweeps."""
-    global _sandboxes_instance
+    """Existing leases keep heartbeating via their old manager, as before."""
+    global _sandboxes_instance, _profiles
     with _sandboxes_lock:
-        pool, _sandboxes_instance = _sandboxes_instance, None
-    if pool is not None:
+        pools = list(_routed.values())
+        if _sandboxes_instance is not None:
+            pools.append(_sandboxes_instance)
+        _sandboxes_instance = _profiles = None
+        _routed.clear()
+    for pool in pools:
         pool.stop_sweeping()
 
 
@@ -149,10 +180,18 @@ class AgentSandboxProvider(TerminalEnvironmentProvider):
         persistent = bool((container_config or {}).get("container_persistent", True))
         # Hermes's short-lived probes (e.g. "prompt-backend-probe", which inspects the backend for
         # the system prompt) must not keep a sandbox: delete their claim on cleanup.
-        if "probe" in task_id:
+        if task_id == "prompt-backend-probe":
             persistent = False
-        return AgentSandboxEnvironment(cwd=cwd or WORKDIR, timeout=timeout,
-                                       lease=_sandboxes().acquire(task_id, persistent=persistent))
+        pool = _sandboxes()
+        profile = pool.settings.profile
+        if profile and task_id.startswith("profile:") and task_id.split(":", 2)[1] != profile:
+            raise PermissionError("task profile does not match the bound sandbox route")
+        lease = pool.acquire(task_id, persistent=persistent)
+        try:
+            return AgentSandboxEnvironment(cwd=cwd or WORKDIR, timeout=timeout, lease=lease)
+        except BaseException:
+            lease.release()
+            raise
 
 
 # on_session_delete reasons after which the session still exists (see _on_session_delete).
@@ -166,7 +205,7 @@ def _on_session_delete(session_id: Optional[str] = None, reason: Optional[str] =
     Fired after a committed delete/prune (manual or sessions.auto_prune), after an archive
     (reason="archive") and after `hermes sessions repair-profiles` moved a session to another
     profile (reason="profile_repair"). Archived sessions stay resumable and a moved session keeps
-    its id (claims are named by session id, not profile), so both keep their sandbox.
+    its id. Neither triggers deletion; a different policy route cannot reuse the old claim.
     Fail-open: errors are logged, never raised into Hermes.
     """
     if reason in _KEEPS_SANDBOX:
@@ -186,8 +225,8 @@ def _on_session_delete(session_id: Optional[str] = None, reason: Optional[str] =
 def register(ctx):
     ctx.register_terminal_environment_provider(AgentSandboxProvider())
     ctx.register_hook("on_session_delete", _on_session_delete)
-    # Sweep from the start, not only once this process creates an environment: a restarted gateway
-    # must also put to sleep the sandboxes its predecessor left running. Only in the cluster.
+    # Start the legacy pool or the currently bound route in-cluster. Other routes start
+    # sweeping lazily when _sandboxes() first resolves them.
     if os.environ.get("KUBERNETES_SERVICE_HOST"):
         try:
             _sandboxes().start_sweeping()

@@ -1,0 +1,4 @@
+{
+  "default": {"namespace": "sandbox-check", "warmpool": "check", "max_active": 1},
+  "reports": {"namespace": "sandbox-reports", "warmpool": "light", "max_active": 2, "queue_timeout": 5}
+}

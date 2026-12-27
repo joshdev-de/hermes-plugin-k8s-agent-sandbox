@@ -72,13 +72,15 @@ class FakeCluster:
         """A claim bound to its own Sandbox, as create_sandbox leaves it."""
         sandbox = f"sb-{name}"
         meta = {"name": name, "labels": dict(labels or {}), "annotations": dict(annotations or {}),
-                "uid": f"claim-{next(self._uids)}"}
+                "uid": f"claim-{next(self._uids)}", "resourceVersion": "1"}
         if created:
             meta["creationTimestamp"] = created
         self.objects[(CLAIM_GROUP, CLAIMS, name)] = {
             "metadata": meta, "status": {"sandbox": {"name": sandbox}}}
         self.objects[(SANDBOX_GROUP, SANDBOXES, sandbox)] = {
-            "metadata": {"name": sandbox, "uid": f"sb-{next(self._uids)}"},
+            "metadata": {"name": sandbox, "uid": f"sb-{next(self._uids)}", "resourceVersion": "1", "generation": 1,
+                         "ownerReferences": [{"kind": "SandboxClaim", "name": name, "uid": meta["uid"],
+                                              "apiVersion": f"{CLAIM_GROUP}/v1beta1", "controller": True}]},
             "spec": {"operatingMode": mode}}
         if mode == "Running":
             self.pods[sandbox] = {}
@@ -109,22 +111,33 @@ class FakeCluster:
         obj = self.objects.get((group, plural, name))
         if obj is None:
             raise ApiError(404)
-        uid = (body.get("metadata") or {}).get("uid")
-        if uid is not None and uid != obj["metadata"].get("uid"):
-            raise ApiError(409)
+        self._check_preconditions(obj, body.get("metadata") or {})
         before = (obj.get("spec") or {}).get("operatingMode", "Running")
         _merge(obj, body)
+        obj["metadata"]["resourceVersion"] = str(int(obj["metadata"]["resourceVersion"]) + 1)
         if plural == SANDBOXES:   # the controller
             after = obj["spec"].get("operatingMode", "Running")
+            if before != after:
+                obj["metadata"]["generation"] += 1
             if before == "Suspended" and after == "Running":
                 self.pods[name] = {}
             elif after == "Suspended":
                 self.pods.pop(name, None)
 
-    def delete_namespaced_custom_object(self, group, version, namespace, plural, name):
-        obj = self.objects.pop((group, plural, name), None)
+        return copy.deepcopy(obj)
+
+    @staticmethod
+    def _check_preconditions(obj, conditions):
+        for key in ("uid", "resourceVersion"):
+            if key in conditions and conditions[key] != obj["metadata"][key]:
+                raise ApiError(409)
+
+    def delete_namespaced_custom_object(self, group, version, namespace, plural, name, *, body=None):
+        obj = self.objects.get((group, plural, name))
         if obj is None:
             raise ApiError(404)
+        self._check_preconditions(obj, (body or {}).get("preconditions", {}))
+        del self.objects[(group, plural, name)]
         if plural == CLAIMS:      # the Sandbox, its pod and volume go with the claim
             sandbox = obj["status"]["sandbox"]["name"]
             self.objects.pop((SANDBOX_GROUP, SANDBOXES, sandbox), None)
@@ -149,7 +162,8 @@ class FakeSandbox:
         self.commands = types.SimpleNamespace(run=self._run, start=self._start)
         self.files = types.SimpleNamespace(write=self._write)
         # exec_prefix() resolves sandboxd's gRPC address through the connector.
-        self.connector = types.SimpleNamespace(connect=self._pod,
+        self.k8s_helper = types.SimpleNamespace(wait_for_sandbox_ready=self._wait_ready)
+        self.connector = types.SimpleNamespace(connect=self._pod, close=lambda: None,
                                                strategy=types.SimpleNamespace(grpc_target="10.0.0.7:8080"))
         self.ran = []   # every command, in order
 
@@ -170,6 +184,11 @@ class FakeSandbox:
         if self.is_suspended():
             self._cluster.patch_namespaced_custom_object(
                 SANDBOX_GROUP, "v1beta1", "ns", SANDBOXES, self.sandbox_id, {"spec": {"operatingMode": "Running"}})
+
+    def _wait_ready(self, name, namespace, timeout, *, min_generation):
+        assert name == self.sandbox_id and not self.is_suspended()
+        assert self._cluster.sandbox(name)["metadata"]["generation"] >= min_generation
+        self.resumed_with = timeout
 
     def close_connection(self):
         self.closed = True
@@ -264,7 +283,9 @@ class FakeSdk:
         self.cluster = cluster
         self.created = []       # create_sandbox kwargs, in order
         self.deleted = []       # claim names passed to delete_sandbox
-        self._handles = {}      # claim -> FakeSandbox (shared while active)
+        self._handles = {}      # last handle per claim, for test assertions even after release
+        self._active_connection_sandboxes = {}  # SDK registry, including closed handles until pruned
+        self._explicit_claims = set()
 
     def create_sandbox(self, *, warmpool, namespace, claim_name, labels, adopt_existing,
                        shutdown_after_seconds, sandbox_ready_timeout):
@@ -272,17 +293,21 @@ class FakeSdk:
                                  labels=labels, adopt_existing=adopt_existing,
                                  shutdown_after_seconds=shutdown_after_seconds,
                                  sandbox_ready_timeout=sandbox_ready_timeout))
+        key = (namespace, claim_name)
+        self._explicit_claims.add(key)
         claim = self.cluster.claim(claim_name)
         if claim is None:
             self.cluster.add_claim(claim_name, labels=labels)
+            self.cluster.claim(claim_name)["spec"] = {"warmPoolRef": {"name": warmpool}}
         elif not adopt_existing:
             raise ApiError(409)
         elif self.cluster.mode_of(claim_name) == "Suspended":
             raise TimeoutError(f"claim {claim_name} not Ready after {sandbox_ready_timeout}s")
         sandbox_id = self.cluster.claim(claim_name)["status"]["sandbox"]["name"]
-        handle = self._handles.get(claim_name)
+        handle = self._active_connection_sandboxes.get(key)
         if handle is None or not handle.is_active:
             handle = self._handles[claim_name] = FakeSandbox(self, claim_name, sandbox_id)
+            self._active_connection_sandboxes[key] = handle
         return handle
 
     def handle(self, claim_name):
@@ -291,7 +316,8 @@ class FakeSdk:
 
     def delete_sandbox(self, claim_name, namespace="default"):
         self.deleted.append(claim_name)
-        handle = self._handles.pop(claim_name, None)
+        handle = self._active_connection_sandboxes.pop((namespace, claim_name), None)
+        self._handles.pop(claim_name, None)
         if handle is not None:
             handle.close_connection()
         try:

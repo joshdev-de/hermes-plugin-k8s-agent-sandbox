@@ -19,6 +19,7 @@ import re
 import shlex
 import sys
 import threading
+from contextlib import contextmanager
 from typing import Optional
 
 # The published plugin API name (hermes_cli/data/plugin_api.json). Since Hermes 1.0 it is an alias
@@ -180,7 +181,11 @@ class AgentSandboxEnvironment(BaseEnvironment):
         super().__init__(cwd=cwd, timeout=timeout)
         self._lease = lease
         self._persistent = lease.persistent   # Hermes's is_persistent_env reads this attribute
-        self._lock = threading.Lock()
+        self._idle = threading.Condition()
+        self._process_calls: list[int] = []
+        self._deferred_cleanup = False
+        self._cleaned = False
+        lease.attach_environment()
 
     def _before_execute(self) -> None:
         super()._before_execute()
@@ -216,7 +221,7 @@ class AgentSandboxEnvironment(BaseEnvironment):
         None (Hermes then treats the backend as unable to stream) when there is no sandbox
         (cleaned up) or its gRPC address can't be resolved right now.
         """
-        if not self._lease.held:
+        if self._cleaned or not self._lease.held:
             return None
         try:
             target = self._lease.stream_target()   # resumes a sandbox another process suspended
@@ -233,17 +238,70 @@ class AgentSandboxEnvironment(BaseEnvironment):
                 logger.warning("k8s_agent_sandbox: refusing stream for user %r (not an account name)", user)
                 return None
             argv += ["runuser", "-u", user, "--"]
-        return argv
+        # Resolving a target can take long enough for cleanup to start.
+        return None if self._cleaned or not self._lease.held else argv
+
+    def _check_launch_allowed(self) -> None:
+        """Hermes also calls this after resolving the prefix, just before spawning."""
+        if self._cleaned or not self._lease.held:
+            raise RuntimeError("sandbox environment is being cleaned up")
+
+    @contextmanager
+    def _process_call(self):
+        # Hermes removes processes from its table *before* reaping them, including
+        # a stale process replaced by start_process. Track the whole call instead.
+        thread = threading.get_ident()
+        with self._idle:
+            self._process_calls.append(thread)
+        try:
+            yield
+        finally:
+            with self._idle:
+                self._process_calls.remove(thread)
+                self._idle.notify_all()
+                finish = self._deferred_cleanup and not self._process_calls
+                if finish:
+                    self._deferred_cleanup = False
+            if finish:
+                self._finish_cleanup()
+
+    def start_process(self, *args, **kwargs):
+        with self._process_call():
+            self._check_launch_allowed()
+            return super().start_process(*args, **kwargs)
+
+    def stop_process(self, *args, **kwargs):
+        with self._process_call():
+            return super().stop_process(*args, **kwargs)
+
+    def stop_all_processes(self, *args, **kwargs):
+        with self._process_call():
+            return super().stop_all_processes(*args, **kwargs)
 
     def cleanup(self):
-        with self._lock:
-            if not self._lease.held:
+        with self._idle:
+            if self._cleaned:
                 return
-            # Long-lived processes this environment started (Docker's cleanup does the same): stop
-            # them in the sandbox (recorded pid) and their local bridge clients.
-            try:
-                self.stop_all_processes()
-            except Exception as e:
-                logger.warning("k8s_agent_sandbox: stopping long-lived processes of %s failed: %s",
-                               self._lease.claim, e)
-            self._lease.release()   # suspend, delete or keep; never raises
+            self._cleaned = True
+            if threading.get_ident() in self._process_calls:
+                # A callback (e.g. during stream_target) can't wait on its own call
+                # or take Hermes's process-table lock. Let the last call finish up.
+                self._deferred_cleanup = True
+                return
+        self._finish_cleanup()
+
+    def _finish_cleanup(self):
+        with self._idle:
+            self._idle.wait_for(lambda: not self._process_calls)
+        # Long-lived processes this environment started (Docker's cleanup does the same): stop
+        # them in the sandbox (recorded pid) and their local bridge clients.
+        try:
+            self.stop_all_processes()
+        except Exception as e:  # noqa: BLE001 - cleanup must still release the lease
+            logger.warning("k8s_agent_sandbox: stopping long-lived processes of %s failed: %s",
+                           self._lease.claim, e)
+        finally:
+            # A concurrent stop could have won the race to clear the table.
+            with self._idle:
+                self._idle.wait_for(lambda: not self._process_calls)
+            self._lease.release(environment_done=True)   # suspend, delete or keep; never raises

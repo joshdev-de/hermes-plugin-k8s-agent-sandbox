@@ -1,0 +1,23 @@
+# kube-state-metrics --custom-resource-state-config-file (not a Kubernetes manifest)
+kind: CustomResourceStateMetrics
+spec:
+  resources:
+    - groupVersionKind:
+        group: extensions.agents.x-k8s.io
+        version: v1beta1
+        kind: SandboxWarmPool
+      metricNamePrefix: hermes_sandbox_pool
+      labelsFromPath:
+        namespace: [metadata, namespace]
+        pool: [metadata, name]
+      metrics:
+        - name: desired
+          help: Desired number of unclaimed warm sandboxes.
+          each:
+            type: Gauge
+            gauge: { path: [spec, replicas] }
+        - name: ready
+          help: Ready unclaimed sandboxes (zero if not reported).
+          each:
+            type: Gauge
+            gauge: { path: [status, readyReplicas], nilIsZero: true }
